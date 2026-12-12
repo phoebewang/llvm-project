@@ -23,6 +23,7 @@
 #include "X86Subtarget.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/CodeGen/LiveIntervals.h"
+#include "llvm/CodeGen/LiveRangeEdit.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstr.h"
@@ -97,9 +98,9 @@ static bool isShapeOperand(const MachineInstr &MI, unsigned OpIdx) {
 /// operands of the tile pseudos any more: constant shapes were stored as
 /// immediates and the others are stored from their register by a separate
 /// instruction. Mark them undef so GPR allocation does not keep the shape
-/// registers live for them, and erase the move-immediates that become dead.
-static void dropShapeOperands(MachineFunction &MF, MachineRegisterInfo &MRI,
-                              LiveIntervals &LIS) {
+/// registers live for them, and erase the defs that become dead.
+static void dropShapeOperands(MachineFunction &MF, LiveIntervals &LIS,
+                              VirtRegMap &VRM) {
   SetVector<Register> ShapeRegs;
   for (MachineBasicBlock &MBB : MF)
     for (MachineInstr &MI : MBB)
@@ -112,30 +113,11 @@ static void dropShapeOperands(MachineFunction &MF, MachineRegisterInfo &MRI,
         ShapeRegs.insert(MO.getReg());
       }
 
-  for (Register Reg : ShapeRegs) {
-    SmallVector<MachineInstr *, 4> Dead;
+  SmallVector<MachineInstr *, 4> Dead;
+  for (Register Reg : ShapeRegs)
     LIS.shrinkToUses(&LIS.getInterval(Reg), &Dead);
-    bool Erased = false;
-    for (MachineInstr *DefMI : Dead) {
-      // Only erase plain move-immediates whose other defs (e.g. EFLAGS of
-      // MOV32r0) are dead as well. Other dead defs keep their dead flag.
-      if (!DefMI->isMoveImmediate() && DefMI->getOpcode() != X86::MOV32r0)
-        continue;
-      if (any_of(DefMI->all_defs(), [&](const MachineOperand &MO) {
-            return MO.getReg() != Reg && !MO.isDead();
-          }))
-        continue;
-      LIS.RemoveMachineInstrFromMaps(*DefMI);
-      DefMI->eraseFromParent();
-      Erased = true;
-    }
-    if (!Erased)
-      continue;
-    // Rebuild the interval: it may be left with undef uses only.
-    LIS.removeInterval(Reg);
-    if (!MRI.reg_nodbg_empty(Reg))
-      LIS.createAndComputeVirtRegInterval(Reg);
-  }
+  SmallVector<Register, 4> NewRegs;
+  LiveRangeEdit(nullptr, NewRegs, MF, LIS, &VRM).eliminateDeadDefs(Dead);
 }
 
 static bool tileConfig(MachineFunction &MF,
@@ -205,7 +187,7 @@ static bool tileConfig(MachineFunction &MF,
   // ACE Palette 2 uses fixed tile dimensions (16x64), so skip writing
   // shapes - bytes 1-63 must remain zero for ACE.
   if (X86FI->getACEProgModel() == ACEProgModelEnum::ACE_ManagedRA) {
-    dropShapeOperands(MF, MRI, LIS);
+    dropShapeOperands(MF, LIS, VRM);
     return true;
   }
 
@@ -284,7 +266,7 @@ static bool tileConfig(MachineFunction &MF,
 
   // Do this after all tiles are configured: the loop above reads the defs of
   // the shape registers, which tiles commonly share.
-  dropShapeOperands(MF, MRI, LIS);
+  dropShapeOperands(MF, LIS, VRM);
   return true;
 }
 
